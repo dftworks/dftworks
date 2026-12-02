@@ -202,7 +202,7 @@ fn pz_correlation_parametric(
 }
 
 #[inline]
-fn pz_correlation_spin(rho: f64, zeta: f64) -> (f64, f64, f64) {
+pub(crate) fn pz_correlation_spin(rho: f64, zeta: f64) -> (f64, f64, f64) {
     let (vc_u, ec_u) = pz_correlation_unpolarized(rho);
     let (vc_p, ec_p) = pz_correlation_polarized_limit(rho);
 

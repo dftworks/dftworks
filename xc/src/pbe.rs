@@ -3,6 +3,7 @@ use ndarray::Array3;
 use types::c64;
 use types::{Matrix, MatrixExt, MatrixF64Ext};
 
+use crate::ldapz::pz_correlation_spin;
 use crate::XC;
 
 // -----------------------------------------------------------------------------
@@ -130,6 +131,24 @@ fn compute_nonspin_potential(
     }
 }
 
+// -----------------------------------------------------------------------------
+// Spin-polarized PBE
+// -----------------------------------------------------------------------------
+//
+// Energy per volume f = f_x + f_c, with g_s = |grad rho_s| and g = |grad rho|:
+//
+//   f_x = rho_up * eps_x(2 rho_up, 2 g_up) + rho_dn * eps_x(2 rho_dn, 2 g_dn)
+//         (exact spin scaling of exchange: E_x[up, dn] = (E_x[2 up] + E_x[2 dn]) / 2)
+//   f_c = rho * [ eps_c^LDA(rho, zeta) + H(eps_c^LDA, phi, t) ]
+//         phi = ((1 + zeta)^(2/3) + (1 - zeta)^(2/3)) / 2,  t = g / (2 phi k_s rho)
+//
+// For rho_up = rho_dn this is exactly the spin-unpolarized PBE above.
+//
+// Potential for spin s:
+//   v_s = d f / d rho_s - div(B_s)
+//   B_s = (d f_x / d g_s) grad rho_s / g_s + (d f_c / d g) grad rho / g
+// -----------------------------------------------------------------------------
+
 fn compute_spin_potential(
     gvec: &gvector::GVector,
     pwden: &pwdensity::PWDensity,
@@ -141,105 +160,174 @@ fn compute_spin_potential(
     exc: &mut Array3<c64>,
 ) {
     let nfft = rho_up.as_slice().len();
+    let grad_up = gradient(gvec, pwden, rgtrans, rho_up);
+    let grad_dn = gradient(gvec, pwden, rgtrans, rho_dn);
 
-    // For spin-collinear PBE in this code path, we evaluate each spin channel
-    // with the same scalar non-spin PBE building blocks, then combine channel
-    // energy densities into the total eps_xc field.
+    let terms = build_spin_terms(rho_up.as_slice(), rho_dn.as_slice(), &grad_up, &grad_dn);
 
-    // 1) Gradients for up channel.
-    let mut grad_up_x = Array3::<c64>::new(rho_up.shape());
-    let mut grad_up_y = Array3::<c64>::new(rho_up.shape());
-    let mut grad_up_z = Array3::<c64>::new(rho_up.shape());
-    rgtrans.gradient_r3d(
-        gvec,
-        pwden,
-        rho_up.as_slice(),
-        grad_up_x.as_mut_slice(),
-        grad_up_y.as_mut_slice(),
-        grad_up_z.as_mut_slice(),
-    );
-
-    // 2) Gradients for down channel.
-    let mut grad_dn_x = Array3::<c64>::new(rho_dn.shape());
-    let mut grad_dn_y = Array3::<c64>::new(rho_dn.shape());
-    let mut grad_dn_z = Array3::<c64>::new(rho_dn.shape());
-    rgtrans.gradient_r3d(
-        gvec,
-        pwden,
-        rho_dn.as_slice(),
-        grad_dn_x.as_mut_slice(),
-        grad_dn_y.as_mut_slice(),
-        grad_dn_z.as_mut_slice(),
-    );
-
-    // 3) Channel-local terms and B vectors for up channel.
-    let mut local_up = vec![0.0; nfft];
-    let mut eps_up = vec![c64::new(0.0, 0.0); nfft];
-    let mut bup_x = vec![c64::new(0.0, 0.0); nfft];
-    let mut bup_y = vec![c64::new(0.0, 0.0); nfft];
-    let mut bup_z = vec![c64::new(0.0, 0.0); nfft];
-
-    build_channel_terms(
-        rho_up.as_slice(),
-        grad_up_x.as_slice(),
-        grad_up_y.as_slice(),
-        grad_up_z.as_slice(),
-        &mut local_up,
-        &mut eps_up,
-        &mut bup_x,
-        &mut bup_y,
-        &mut bup_z,
-    );
-
-    // 4) Channel-local terms and B vectors for down channel.
-    let mut local_dn = vec![0.0; nfft];
-    let mut eps_dn = vec![c64::new(0.0, 0.0); nfft];
-    let mut bdn_x = vec![c64::new(0.0, 0.0); nfft];
-    let mut bdn_y = vec![c64::new(0.0, 0.0); nfft];
-    let mut bdn_z = vec![c64::new(0.0, 0.0); nfft];
-
-    build_channel_terms(
-        rho_dn.as_slice(),
-        grad_dn_x.as_slice(),
-        grad_dn_y.as_slice(),
-        grad_dn_z.as_slice(),
-        &mut local_dn,
-        &mut eps_dn,
-        &mut bdn_x,
-        &mut bdn_y,
-        &mut bdn_z,
-    );
-
-    // 5) Divergence terms for each channel.
     let mut div_up = vec![c64::new(0.0, 0.0); nfft];
     let mut div_dn = vec![c64::new(0.0, 0.0); nfft];
-    rgtrans.divergence_r3d(gvec, pwden, &bup_x, &bup_y, &bup_z, &mut div_up);
-    rgtrans.divergence_r3d(gvec, pwden, &bdn_x, &bdn_y, &bdn_z, &mut div_dn);
+    let [bux, buy, buz] = &terms.b_up;
+    let [bdx, bdy, bdz] = &terms.b_dn;
+    rgtrans.divergence_r3d(gvec, pwden, bux, buy, buz, &mut div_up);
+    rgtrans.divergence_r3d(gvec, pwden, bdx, bdy, bdz, &mut div_dn);
 
-    let rho_up_slice = rho_up.as_slice();
-    let rho_dn_slice = rho_dn.as_slice();
     let vxc_up_slice = vxc_up.as_mut_slice();
     let vxc_dn_slice = vxc_dn.as_mut_slice();
     let exc_slice = exc.as_mut_slice();
-
-    // 6) Assemble v_xc(up/down) and total eps_xc.
     for i in 0..nfft {
-        let ru = rho_up_slice[i].norm().max(RHO_FLOOR);
-        let rd = rho_dn_slice[i].norm().max(RHO_FLOOR);
-        let rt = ru + rd;
-
-        // Channel-wise GGA functional derivative.
-        vxc_up_slice[i] = c64::new(local_up[i] - div_up[i].re, 0.0);
-        vxc_dn_slice[i] = c64::new(local_dn[i] - div_dn[i].re, 0.0);
-
-        // Total eps_xc returned in the conventional rho-weighted form.
-        let eps = if rt > RHO_FLOOR {
-            (ru * eps_up[i].re + rd * eps_dn[i].re) / rt
-        } else {
-            0.0
-        };
-        exc_slice[i] = c64::new(eps, 0.0);
+        vxc_up_slice[i] = c64::new(terms.local_up[i] - div_up[i].re, 0.0);
+        vxc_dn_slice[i] = c64::new(terms.local_dn[i] - div_dn[i].re, 0.0);
+        exc_slice[i] = c64::new(terms.eps[i], 0.0);
     }
+}
+
+/// Cartesian components of grad rho on the real-space mesh.
+fn gradient(
+    gvec: &gvector::GVector,
+    pwden: &pwdensity::PWDensity,
+    rgtrans: &rgtransform::RGTransform,
+    rho: &Array3<c64>,
+) -> [Vec<c64>; 3] {
+    let n = rho.as_slice().len();
+    let mut gx = vec![c64::new(0.0, 0.0); n];
+    let mut gy = vec![c64::new(0.0, 0.0); n];
+    let mut gz = vec![c64::new(0.0, 0.0); n];
+    rgtrans.gradient_r3d(gvec, pwden, rho.as_slice(), &mut gx, &mut gy, &mut gz);
+    [gx, gy, gz]
+}
+
+/// Per-point pieces of the spin-polarized PBE potential (see the note above).
+struct SpinTerms {
+    /// d f / d rho_up and d f / d rho_dn
+    local_up: Vec<f64>,
+    local_dn: Vec<f64>,
+    /// eps_xc = f / rho
+    eps: Vec<f64>,
+    /// B_up and B_dn, x/y/z components
+    b_up: [Vec<c64>; 3],
+    b_dn: [Vec<c64>; 3],
+}
+
+fn build_spin_terms(
+    rho_up: &[c64],
+    rho_dn: &[c64],
+    grad_up: &[Vec<c64>; 3],
+    grad_dn: &[Vec<c64>; 3],
+) -> SpinTerms {
+    let n = rho_up.len();
+    let zero = || vec![c64::new(0.0, 0.0); n];
+    let mut terms = SpinTerms {
+        local_up: vec![0.0; n],
+        local_dn: vec![0.0; n],
+        eps: vec![0.0; n],
+        b_up: [zero(), zero(), zero()],
+        b_dn: [zero(), zero(), zero()],
+    };
+
+    for i in 0..n {
+        let ru = rho_up[i].norm().max(RHO_FLOOR);
+        let rd = rho_dn[i].norm().max(RHO_FLOOR);
+
+        let gu = [grad_up[0][i].re, grad_up[1][i].re, grad_up[2][i].re];
+        let gd = [grad_dn[0][i].re, grad_dn[1][i].re, grad_dn[2][i].re];
+        let g = [gu[0] + gd[0], gu[1] + gd[1], gu[2] + gd[2]];
+        let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let (gu_norm, gd_norm, g_norm) = (norm(gu), norm(gd), norm(g));
+
+        // exchange: each spin on its own
+        let fx_up = exchange_energy_density_spin(ru, gu_norm);
+        let fx_dn = exchange_energy_density_spin(rd, gd_norm);
+        let dfx_drho_up =
+            central_difference(|r| exchange_energy_density_spin(r, gu_norm), ru, RHO_FLOOR);
+        let dfx_drho_dn =
+            central_difference(|r| exchange_energy_density_spin(r, gd_norm), rd, RHO_FLOOR);
+        let dfx_dg_up = central_difference(|x| exchange_energy_density_spin(ru, x), gu_norm, 0.0);
+        let dfx_dg_dn = central_difference(|x| exchange_energy_density_spin(rd, x), gd_norm, 0.0);
+
+        // correlation: total density, spin polarization and total gradient
+        let fc = correlation_energy_density_spin(ru, rd, g_norm);
+        let dfc_drho_up = central_difference(
+            |r| correlation_energy_density_spin(r, rd, g_norm),
+            ru,
+            RHO_FLOOR,
+        );
+        let dfc_drho_dn = central_difference(
+            |r| correlation_energy_density_spin(ru, r, g_norm),
+            rd,
+            RHO_FLOOR,
+        );
+        let dfc_dg =
+            central_difference(|x| correlation_energy_density_spin(ru, rd, x), g_norm, 0.0);
+
+        terms.local_up[i] = dfx_drho_up + dfc_drho_up;
+        terms.local_dn[i] = dfx_drho_dn + dfc_drho_dn;
+        terms.eps[i] = (fx_up + fx_dn + fc) / (ru + rd);
+
+        // B_s = (d f_x / d g_s) grad rho_s / g_s + (d f_c / d g) grad rho / g,
+        // with the same guard against tiny gradients as the spin-unpolarized code.
+        let unit = |v: [f64; 3], v_norm: f64, coeff: f64| -> [f64; 3] {
+            if v_norm > GRAD_FLOOR {
+                let c = coeff / v_norm;
+                [c * v[0], c * v[1], c * v[2]]
+            } else {
+                [0.0; 3]
+            }
+        };
+        let bx_up = unit(gu, gu_norm, dfx_dg_up);
+        let bx_dn = unit(gd, gd_norm, dfx_dg_dn);
+        let bc = unit(g, g_norm, dfc_dg);
+        for k in 0..3 {
+            terms.b_up[k][i] = c64::new(bx_up[k] + bc[k], 0.0);
+            terms.b_dn[k][i] = c64::new(bx_dn[k] + bc[k], 0.0);
+        }
+    }
+
+    terms
+}
+
+/// Exchange energy per volume of one spin: rho_s * eps_x(2 rho_s, 2 g_s).
+#[inline]
+fn exchange_energy_density_spin(rho_s: f64, grad_norm_s: f64) -> f64 {
+    let rho_s = rho_s.max(RHO_FLOOR);
+    rho_s * eps_x_pbe_nonspin(2.0 * rho_s, 2.0 * grad_norm_s.max(0.0))
+}
+
+/// Correlation energy per volume: rho * (eps_c^LDA(rho, zeta) + H).
+#[inline]
+fn correlation_energy_density_spin(rho_up: f64, rho_dn: f64, grad_norm: f64) -> f64 {
+    let rho = rho_up.max(RHO_FLOOR) + rho_dn.max(RHO_FLOOR);
+    let zeta = ((rho_up - rho_dn) / rho).clamp(-1.0, 1.0);
+    let (_, _, eps_c_lda) = pz_correlation_spin(rho, zeta);
+
+    // phi(zeta) has an infinite derivative at |zeta| = 1, which would make the
+    // minority-spin potential diverge where that spin's density vanishes (and keep
+    // a fully polarized start from ever depolarizing). As in libxc and Quantum
+    // ESPRESSO, keep |zeta| slightly below 1 here.
+    let zeta_phi = zeta.clamp(-1.0 + ZETA_GAP, 1.0 - ZETA_GAP);
+    let phi = 0.5 * ((1.0 + zeta_phi).powf(TWO_THIRD) + (1.0 - zeta_phi).powf(TWO_THIRD));
+    let phi3 = phi * phi * phi;
+
+    let kf = (3.0 * PI * PI * rho).powf(ONE_THIRD);
+    let ks = (FOURPI * kf / PI).sqrt();
+    let t = grad_norm.max(0.0) / (2.0 * phi * ks * rho).max(RHO_FLOOR);
+    let t2 = t * t;
+
+    let exp_arg = (-eps_c_lda / (GAMMA * phi3)).clamp(-50.0, 50.0);
+    let a = (BETA / GAMMA) / (exp_arg.exp() - 1.0).max(1.0E-14);
+    let at2 = a * t2;
+    let h = GAMMA * phi3 * (1.0 + (BETA / GAMMA) * t2 * (1.0 + at2) / (1.0 + at2 + at2 * at2)).ln();
+
+    rho * (eps_c_lda + h)
+}
+
+/// Central finite difference df/dx, with the step rule of pbe_local_derivatives.
+#[inline]
+fn central_difference(f: impl Fn(f64) -> f64, x: f64, floor: f64) -> f64 {
+    let h = (x * 1.0E-6).max(1.0E-10);
+    let x_p = x + h;
+    let x_m = (x - h).max(floor);
+    (f(x_p) - f(x_m)) / (x_p - x_m)
 }
 
 pub(crate) fn stress_correction_nonspin(
@@ -309,86 +397,19 @@ pub(crate) fn stress_correction_spin(
     rho_dn: &Array3<c64>,
 ) -> Matrix<f64> {
     let nfft = rho_up.as_slice().len();
+    let grad_up = gradient(gvec, pwden, rgtrans, rho_up);
+    let grad_dn = gradient(gvec, pwden, rgtrans, rho_dn);
+    let terms = build_spin_terms(rho_up.as_slice(), rho_dn.as_slice(), &grad_up, &grad_dn);
 
-    let mut grad_up_x = Array3::<c64>::new(rho_up.shape());
-    let mut grad_up_y = Array3::<c64>::new(rho_up.shape());
-    let mut grad_up_z = Array3::<c64>::new(rho_up.shape());
-    rgtrans.gradient_r3d(
-        gvec,
-        pwden,
-        rho_up.as_slice(),
-        grad_up_x.as_mut_slice(),
-        grad_up_y.as_mut_slice(),
-        grad_up_z.as_mut_slice(),
-    );
-
-    let mut grad_dn_x = Array3::<c64>::new(rho_dn.shape());
-    let mut grad_dn_y = Array3::<c64>::new(rho_dn.shape());
-    let mut grad_dn_z = Array3::<c64>::new(rho_dn.shape());
-    rgtrans.gradient_r3d(
-        gvec,
-        pwden,
-        rho_dn.as_slice(),
-        grad_dn_x.as_mut_slice(),
-        grad_dn_y.as_mut_slice(),
-        grad_dn_z.as_mut_slice(),
-    );
-
-    let mut local_up = vec![0.0; nfft];
-    let mut eps_up = vec![c64::new(0.0, 0.0); nfft];
-    let mut bup_x = vec![c64::new(0.0, 0.0); nfft];
-    let mut bup_y = vec![c64::new(0.0, 0.0); nfft];
-    let mut bup_z = vec![c64::new(0.0, 0.0); nfft];
-    build_channel_terms(
-        rho_up.as_slice(),
-        grad_up_x.as_slice(),
-        grad_up_y.as_slice(),
-        grad_up_z.as_slice(),
-        &mut local_up,
-        &mut eps_up,
-        &mut bup_x,
-        &mut bup_y,
-        &mut bup_z,
-    );
-
-    let mut local_dn = vec![0.0; nfft];
-    let mut eps_dn = vec![c64::new(0.0, 0.0); nfft];
-    let mut bdn_x = vec![c64::new(0.0, 0.0); nfft];
-    let mut bdn_y = vec![c64::new(0.0, 0.0); nfft];
-    let mut bdn_z = vec![c64::new(0.0, 0.0); nfft];
-    build_channel_terms(
-        rho_dn.as_slice(),
-        grad_dn_x.as_slice(),
-        grad_dn_y.as_slice(),
-        grad_dn_z.as_slice(),
-        &mut local_dn,
-        &mut eps_dn,
-        &mut bdn_x,
-        &mut bdn_y,
-        &mut bdn_z,
-    );
-
+    // sum over spins of B_s (x) grad rho_s
     let mut stress = Matrix::<f64>::new(3, 3);
     let weight = 1.0 / nfft as f64;
-
     for i in 0..nfft {
-        let bup = [bup_x[i].re, bup_y[i].re, bup_z[i].re];
-        let grad_up = [
-            grad_up_x.as_slice()[i].re,
-            grad_up_y.as_slice()[i].re,
-            grad_up_z.as_slice()[i].re,
-        ];
-        let bdn = [bdn_x[i].re, bdn_y[i].re, bdn_z[i].re];
-        let grad_dn = [
-            grad_dn_x.as_slice()[i].re,
-            grad_dn_y.as_slice()[i].re,
-            grad_dn_z.as_slice()[i].re,
-        ];
-
         for alpha in 0..3 {
             for beta in 0..3 {
-                stress[(alpha, beta)] +=
-                    weight * (bup[alpha] * grad_up[beta] + bdn[alpha] * grad_dn[beta]);
+                stress[(alpha, beta)] += weight
+                    * (terms.b_up[alpha][i].re * grad_up[beta][i].re
+                        + terms.b_dn[alpha][i].re * grad_dn[beta][i].re);
             }
         }
     }
@@ -490,6 +511,8 @@ const TWO_THIRD: f64 = 2.0 / 3.0;
 
 const RHO_FLOOR: f64 = 1.0E-20;
 const GRAD_FLOOR: f64 = 1.0E-16;
+/// Smallest 1 - |zeta| used in phi(zeta) of spin-polarized PBE correlation.
+const ZETA_GAP: f64 = 1.0E-6;
 
 // PBE constants
 const KAPPA: f64 = 0.804;
